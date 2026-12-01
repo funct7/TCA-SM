@@ -25,35 +25,14 @@ public macro StateMachine() = #externalMacro(
     type: "StateMachineMacro"
 )
 
-// MARK: - ComposableEffect (internal use)
-// Note: @ComposableEffect is auto-applied by @EffectComposition.
-// It remains available for internal use but is not typically needed standalone.
-
-@attached(member, names: arbitrary)
-@attached(extension, conformances: ComposableEffectConvertible)
-public macro ComposableEffect() = #externalMacro(
-    module: "StateMachineMacros",
-    type: "ComposableEffectMembersMacro"
-)
-
-// MARK: - EffectComposition
-
-/// Enables effect composition with `.merge` and `.concat` combinators.
-///
-/// This macro auto-detects `@ComposableStateMachine` and includes `nestedBody` automatically.
-@attached(member, names: arbitrary)
-@attached(memberAttribute)
-public macro EffectComposition() = #externalMacro(
-    module: "StateMachineMacros",
-    type: "EffectCompositionMacro"
-)
-
 // MARK: - ComposableStateMachine
 
-/// Enables state machine composition by generating `body` with `NestedStateMachine` reducers.
+/// Enables state machine composition by generating `reduceNested(into:action:)` with `NestedStateMachine` reducers.
+/// The default `body` runs them before the state machine's own transition.
 ///
 /// Use this macro on features that compose child state machines. It reads:
 /// - `@NestedState` markers on State properties to discover child state paths
+/// - `@NestedStateMachine` markers on parent properties that provide child instances
 /// - `@Forward` markers on Input/IOResult enum cases to discover action mappings
 ///
 /// Example:
@@ -70,7 +49,7 @@ public macro EffectComposition() = #externalMacro(
 ///     // ...
 /// }
 /// ```
-@attached(member, names: arbitrary)
+@attached(member, names: named(reduceNested), named(_nestedReducers))
 public macro ComposableStateMachine() = #externalMacro(
     module: "StateMachineMacros",
     type: "ComposableStateMachineMacro"
@@ -93,6 +72,28 @@ public macro ComposableStateMachine() = #externalMacro(
 public macro NestedState() = #externalMacro(
     module: "StateMachineMacros",
     type: "NestedStateMacro"
+)
+
+/// Marks the parent property that provides a nested child state machine.
+///
+/// It pairs with the `@NestedState` property of the same name, and `@ComposableStateMachine` runs the child
+/// it returns. Use it when the child needs the parent's services. A child without one is created with `Child()`.
+///
+/// Example:
+/// ```swift
+/// struct State {
+///     @NestedState var orderDetail = OrderDetailFeature.State()
+/// }
+///
+/// let deliveryService: DeliveryService
+///
+/// @NestedStateMachine
+/// var orderDetail: OrderDetailFeature { OrderDetailFeature(service: deliveryService) }
+/// ```
+@attached(peer)
+public macro NestedStateMachine() = #externalMacro(
+    module: "StateMachineMacros",
+    type: "NestedStateMachineMacro"
 )
 
 // MARK: - Forward
@@ -150,22 +151,4 @@ public macro Forward<T>(_ target: T) = #externalMacro(
 public macro ForwardValue<T>(_ target: T.Type) = #externalMacro(
     module: "StateMachineMacros",
     type: "ForwardValueMacro"
-)
-
-// MARK: - NestedFeature
-
-/// Declares a nested feature for edge cases like computed properties.
-///
-/// Use this when `@NestedState` on a stored property isn't sufficient.
-///
-/// Example:
-/// ```swift
-/// @ComposableStateMachine
-/// @NestedFeature(CounterFeature.self, state: \.derivedCounter)
-/// struct Feature: StateMachine { ... }
-/// ```
-@attached(peer)
-public macro NestedFeature<T>(_ feature: T.Type, state: KeyPath<Any, Any>) = #externalMacro(
-    module: "StateMachineMacros",
-    type: "NestedFeatureMacro"
 )

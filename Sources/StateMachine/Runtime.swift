@@ -3,73 +3,35 @@ import ComposableArchitecture
 
 // MARK: - Runtime
 
-@available(iOS 16, *)
-public typealias Runtime<SM> = Store<SM.State, SM.Input>
-where
-SM : StateMachine,
-SM.Action : StateMachineEventConvertible
-
-@available(iOS 16, *)
-public extension Store {
-    
-    static func make<SM>(
-        initialState: @autoclosure () -> SM.State,
-        @ReducerBuilder<SM.State, SM.Action> stateMachine: () -> SM,
-        withDependencies prepareDependencies: ((inout DependencyValues) -> Void)? = nil
-    ) -> Runtime<SM>
-    where SM : StateMachine,
-          SM.State == State,
-          SM.Action : StateMachineEventConvertible,
-          SM.Action == Action,
-          Action.Input == SM.Input
-    {
-        Store(
-            initialState: initialState(),
-            reducer: stateMachine,
-            withDependencies: prepareDependencies
-        )
-        .scope(state: \.self, action: SM.Action.input(_:))
-    }
-    
-}
+public typealias Runtime<SM> = Store<SM.State, SM.Input> where SM : StateMachine
 
 // MARK: - Runtimes
 
-@available(iOS 16, *)
 @MainActor
-public enum Runtimes<SM>
-where SM : StateMachine,
-      SM.Action : StateMachineEventConvertible,
-      SM.Action.Input == SM.Input,
-      SM.Action.IOResult == SM.IOResult
-{ }
+public enum Runtimes<SM> where SM : StateMachine { }
 
-@available(iOS 16, *)
 public extension Runtimes {
     
-    static func make(
+    /// Creates a runtime that accepts `SM.Input`.
+    ///
+    /// The closure may return the state machine itself or any reducer wrapping it,
+    /// such as `Feature()._printChanges()`.
+    ///
+    /// Every state machine in the runtime, nested children included, reports its mistakes to `errorReporter`.
+    static func make<R>(
         initialState: @autoclosure () -> SM.State,
-        @ReducerBuilder<SM.State, SM.Action> stateMachine: () -> SM,
+        errorReporter: any StateMachineErrorReporter = RuntimeWarningErrorReporter(),
+        @ReducerBuilder<SM.State, SM.Action> stateMachine: () -> R,
         withDependencies prepareDependencies: ((inout DependencyValues) -> Void)? = nil
     ) -> Runtime<SM>
+    where R : Reducer, R.State == SM.State, R.Action == SM.Action
     {
-        Store.make(
+        Store<SM.State, SM.Action>(
             initialState: initialState(),
-            stateMachine: stateMachine,
+            reducer: { ErrorReportingReducer(base: stateMachine(), reporter: errorReporter) },
             withDependencies: prepareDependencies
         )
+        .scope(state: \.self, action: \.input)
     }
     
 }
-
-// MARK: - StandardRuntime
-
-@available(iOS 16, *)
-public typealias StandardRuntime<SM> = Runtime<SM>
-where SM : StateMachine, SM.Action == StateMachineEvent<SM.Input, SM.IOResult>
-
-@available(iOS 16, *)
-public typealias StandardRuntimes<SM> = Runtimes<SM>
-where
-SM : StateMachine,
-SM.Action == StateMachineEvent<SM.Input, SM.IOResult>

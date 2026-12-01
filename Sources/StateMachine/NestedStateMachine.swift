@@ -1,80 +1,81 @@
 import ComposableArchitecture
-import Combine
 
-/// A reducer that maps parent actions to child actions without using Scope + CasePaths.
+/// A reducer that runs a child state machine on part of its parent state machine's state.
 ///
-/// This enables state machine composition where parent `Input`/`IOResult` cases
-/// are forwarded to nested child state machines.
+/// Parent actions are forwarded to the child with `toChildAction`. The child's IOResults come back
+/// through `fromChildIOResult` as parent IOResults.
 ///
-/// Usage:
+/// Usage, in the parent's `reduceNested` (which `@ComposableStateMachine` generates):
 /// ```swift
-/// var body: some Reducer<State, Action> {
-///     NestedStateMachine(
-///         state: \.counter,
-///         toChildAction: { action in
-///             guard case .input(let input) = action else { return nil }
-///             switch input {
-///             case .counterIncrement: return .input(.incrementTapped)
-///             default: return nil
-///             }
-///         },
-///         fromChildAction: { childAction in
-///             // Map child IOResult back to parent
-///             guard case .ioResult(let result) = childAction else { return nil }
-///             return .ioResult(.counterResult(result))
-///         },
-///         child: { CounterFeature() }
-///     )
-///     // ... parent's own reducer
+/// func reduceNested(into state: inout State, action: Action) -> Effect<Action> {
+///     CombineReducers {
+///         NestedStateMachine<Self, PresetsFeature>(
+///             state: \.presets,
+///             toChildAction: { action in
+///                 switch action {
+///                 case .input(.presetsLoad): .input(.loadButtonTapped)
+///                 case .ioResult(.presetsResult(let result)): .ioResult(result)
+///                 default: nil
+///                 }
+///             },
+///             fromChildIOResult: { result in .presetsResult(result) },
+///             child: { PresetsFeature() }
+///         )
+///     }
+///     ._reduce(into: &state, action: action)
 /// }
 /// ```
-public struct NestedStateMachine<ParentState, ParentAction, Child: Reducer>: Reducer {
-    public typealias State = ParentState
-    public typealias Action = ParentAction
+public struct NestedStateMachine<Parent : StateMachine, Child : StateMachine> : Reducer {
+    public typealias State = Parent.State
+    public typealias Action = Parent.Action
 
-    private let statePath: WritableKeyPath<ParentState, Child.State>
-    private let toChildAction: (ParentAction) -> Child.Action?
-    private let fromChildAction: @Sendable (Child.Action) -> ParentAction?
-    private let child: () -> Child
+    private let _statePath: WritableKeyPath<Parent.State, Child.State>
+    private let _toChildAction: (Parent.Action) -> Child.Action?
+    private let _fromChildIOResult: @Sendable (Child.IOResult) -> Parent.IOResult
+    private let _child: () -> Child
 
     /// Creates a nested state machine reducer.
     ///
     /// - Parameters:
     ///   - state: WritableKeyPath to the child's state within the parent's state.
-    ///   - toChildAction: A function that maps parent actions to child actions.
-    ///                    Returns `nil` for actions that shouldn't be forwarded.
-    ///   - fromChildAction: A function that maps child actions back to parent actions.
-    ///                      Used to propagate child effects to the parent.
-    ///   - child: A closure that creates the child reducer.
+    ///   - toChildAction: Maps parent actions to child actions. Returns `nil` for actions that aren't for the child.
+    ///   - fromChildIOResult: Maps each of the child's IOResults to a parent IOResult.
+    ///   - child: A closure that creates the child state machine.
     public init(
-        state: WritableKeyPath<ParentState, Child.State>,
-        toChildAction: @escaping (ParentAction) -> Child.Action?,
-        fromChildAction: @escaping @Sendable (Child.Action) -> ParentAction?,
+        state: WritableKeyPath<Parent.State, Child.State>,
+        toChildAction: @escaping (Parent.Action) -> Child.Action?,
+        fromChildIOResult: @escaping @Sendable (Child.IOResult) -> Parent.IOResult,
         child: @escaping () -> Child
     ) {
-        self.statePath = state
-        self.toChildAction = toChildAction
-        self.fromChildAction = fromChildAction
-        self.child = child
+        self._statePath = state
+        self._toChildAction = toChildAction
+        self._fromChildIOResult = fromChildIOResult
+        self._child = child
     }
 
-    public func reduce(into state: inout ParentState, action: ParentAction) -> Effect<ParentAction> {
-        guard let childAction = toChildAction(action) else {
+    public func reduce(into state: inout Parent.State, action: Parent.Action) -> Effect<Parent.Action> {
+        guard let childAction = _toChildAction(action) else {
             return .none
         }
-        // Run child reducer on scoped state and capture the effect
-        let childEffect = child().reduce(into: &state[keyPath: statePath], action: childAction)
-        let fromChildAction = self.fromChildAction
+        // Run the child's whole body (its own nested children, wrappers and reports) on the scoped state,
+        // the same way TCA's Scope runs its child.
+        let childEffect = _child()._reduce(into: &state[keyPath: _statePath], action: childAction)
+        let fromChildIOResult = _fromChildIOResult
 
-        // Map child effect's actions to parent actions
-        // We wrap the child effect and transform its actions
-        return childEffect
-            .map { childAction -> ParentAction in
-                // If fromChildAction returns nil, we need a fallback.
-                // This shouldn't happen in practice since child effects should only
-                // produce actions we can map (IOResults).
-                // Use a placeholder action - but we need to handle this properly.
-                fromChildAction(childAction)!
+        // The child's effects send only its IOResults (see applyIOEffect); they come back as parent IOResults.
+        return childEffect.map { childAction in
+            switch childAction {
+            case .ioResult(let ioResult):
+                .ioResult(fromChildIOResult(ioResult))
+            case .input:
+                // Only a custom body can do this, e.g. with TCA's Scope on an Input case. TCA's public Effect API
+                // cannot drop an action, so this stops with the fix in the message.
+                fatalError("""
+                    \(Child.featureName) sent \(Child.eventName(childAction)) from an effect, but a nested \
+                    state machine's effects must send only IOResults. If its body composes a plain TCA reducer with \
+                    Scope on an Input case, compose it with NestedReducer or @Forward(Reducer.Action.self) instead.
+                    """)
             }
+        }
     }
 }

@@ -1,24 +1,22 @@
 import Foundation
 import ComposableArchitecture
 
-public protocol StateMachine : Reducer {
+public protocol StateMachine : Reducer
+where Action == StateMachineEvent<Input, IOResult>, IOEffect.CancelID == CancelID {
     associatedtype Input : Sendable
-    associatedtype IOEffect : Sendable
+    associatedtype IOEffect : Sendable & Hashable & CancelableByID
     associatedtype IOResult : Sendable
+    associatedtype CancelID : Hashable & Sendable
     typealias IOResultStream = AsyncStream<IOResult>
-    
-    typealias Transition = (State?, IOEffect?)
-    
+
+    typealias Transition = StateMachineTransition<State, IOEffect, CancelID>
+
     static func reduceInput(_ state: State, _ input: Input) -> Transition
     static func reduceIOResult(_ state: State, _ ioResult: IOResult) -> Transition
     func runIOEffect(_ ioEffect: IOEffect) -> IOResultStream
-}
 
-public extension StateMachine {
-    static var undefined: Transition { (nil, nil) }
-    static var identity: Transition { (nil, nil) }
-    static func nextState(_ state: State) -> Transition { (state, nil) }
-    static func run(_ effect: IOEffect) -> Transition { (nil, effect) }
-    static func transition(_ state: State, _ effect: IOEffect) -> Transition { (state, effect) }
-    static func unsafe(_ action: @escaping () -> Void) -> Transition { action(); return (nil, nil) }
+    /// Runs the nested children for an event, before this state machine's own transition.
+    ///
+    /// `@ComposableStateMachine` generates it. A state machine without children has none.
+    func reduceNested(into state: inout State, action: Action) -> Effect<Action>
 }
