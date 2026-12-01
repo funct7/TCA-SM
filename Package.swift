@@ -18,13 +18,10 @@ let package = Package(
     products: [
         .library(name: "StateMachine", targets: ["StateMachine"])
     ],
-    // Minimums are no newer than Kakao T's versions. Package.resolved pins Kakao T's actual
-    // versions so this package builds and tests against them, with one exception:
-    // xctest-dynamic-overlay is 1.13.1 (which forwards to swift-issue-reporting 2.1.2) instead of
-    // 1.5.2, because 1.5.2 crashes TCA's TestStore on Xcode 27. The library itself only uses
-    // IssueReporting API that 1.5.2 also has.
+    // TCA 1.25.0 is the lowest version: NestedStateMachine calls Reducer._reduce, added in 1.25.
+    // TCA 1.25.x itself does not compile with Xcode 27 (Swift 6.4); 1.26.0+ does.
     dependencies: [
-        .package(url: "https://github.com/pointfreeco/swift-composable-architecture", from: "1.26.1"),
+        .package(url: "https://github.com/pointfreeco/swift-composable-architecture", from: "1.25.0"),
         .package(url: "https://github.com/pointfreeco/swift-case-paths", from: "1.7.1"),
         .package(url: "https://github.com/swiftlang/swift-syntax", "601.0.1"..<"605.0.0"),
     ],
