@@ -12,6 +12,7 @@ A redesign of transitions, cancellation and effect composition. It breaks the AP
   - Changes are applied in a fixed order: cancels first, then the state, then all effects started together.
   - Transitions are written in the same order: `.cancel(…)` → `.state(…)` → `.effect(…)`. Each part is optional. A wrong order or a repeated part is a compile error with a message.
   - `.cancel` skips `nil` IDs, so a conditional cancel stays one expression: `.cancel(isVisible ? .tooltip : nil).state(next)`.
+  - `.effect` also takes an `[IOEffect]`, for effects whose number depends on the state: `.state(next).effect(effects)`. It works wherever the variadic form does, records duplicates the same way, and an empty list adds no effects (`.effect([])` is `.identity`).
   - `Equatable` when `State` is. Effects and cancel IDs are sets: their order does not matter for equality, and the effects of one transition start in an unspecified order.
 - Cancellation by ID: `StateMachine.CancelID` and `CancelableByID`. Each effect is cancellable by its own `cancelID`.
 - Error reporting: `apply(_:for:to:)` reports two mistakes, naming only cases and types, never associated values:

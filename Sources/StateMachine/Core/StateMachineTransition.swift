@@ -13,6 +13,7 @@ import Foundation
 /// .cancel(.timer).state(next).effect(.fetch(id), .toast(message))
 /// .state(next).effect(.fetch(id))
 /// .effect(.fetch(id))
+/// .state(next).effect(effects) // an [IOEffect] whose size depends on the state
 /// ```
 ///
 /// Writing the parts in another order, or one part twice, is a compile error.
@@ -28,7 +29,7 @@ public enum StateMachineTransition<State, IOEffect : Hashable, CancelID : Hashab
         public let nextState: State?
         /// Then started together.
         public let effects: Set<IOEffect>
-        /// Effects listed more than once in one `.effect(…)`. Each still starts once; the runtime reports them.
+        /// Effects listed more than once in one `.effect(…)`, variadic or array. Each still starts once; the runtime reports them.
         public let duplicateEffects: Set<IOEffect>
 
         init(
@@ -87,7 +88,14 @@ public extension StateMachineTransition {
 
     /// Starts the given effects together.
     static func effect(_ first: IOEffect, _ rest: IOEffect...) -> Self {
-        let listed = Self._effects(first, rest)
+        let listed = Self._effects([first] + rest)
+        return .defined(Changes(effects: listed.effects, duplicateEffects: listed.duplicates))
+    }
+
+    /// Starts the given effects together, for a list built at runtime.
+    /// An empty list adds no effects: `.effect([])` is `.identity`.
+    static func effect(_ effects: [IOEffect]) -> Self {
+        let listed = Self._effects(effects)
         return .defined(Changes(effects: listed.effects, duplicateEffects: listed.duplicates))
     }
 
@@ -104,7 +112,12 @@ public extension StateMachineTransition.WithCancels {
     }
 
     func effect(_ first: IOEffect, _ rest: IOEffect...) -> StateMachineTransition {
-        let listed = StateMachineTransition._effects(first, rest)
+        effect([first] + rest)
+    }
+
+    /// An empty list adds no effects: `.cancel(id).effect([])` is `.cancel(id)`.
+    func effect(_ effects: [IOEffect]) -> StateMachineTransition {
+        let listed = StateMachineTransition._effects(effects)
         return .defined(_Transition.Changes(cancelIDs: cancelIDs, effects: listed.effects, duplicateEffects: listed.duplicates))
     }
 
@@ -113,7 +126,12 @@ public extension StateMachineTransition.WithCancels {
 public extension StateMachineTransition.WithState {
 
     func effect(_ first: IOEffect, _ rest: IOEffect...) -> StateMachineTransition {
-        let listed = StateMachineTransition._effects(first, rest)
+        effect([first] + rest)
+    }
+
+    /// An empty list adds no effects: `.state(next).effect([])` is `.state(next)`.
+    func effect(_ effects: [IOEffect]) -> StateMachineTransition {
+        let listed = StateMachineTransition._effects(effects)
         return .defined(_Transition.Changes(
             cancelIDs: cancelIDs,
             nextState: nextState,
@@ -136,6 +154,9 @@ public extension StateMachineTransition {
     @available(*, unavailable, message: "list all effects in one .effect(...)")
     func effect(_ first: IOEffect, _ rest: IOEffect...) -> Self { fatalError() }
 
+    @available(*, unavailable, message: "list all effects in one .effect(...)")
+    func effect(_ effects: [IOEffect]) -> Self { fatalError() }
+
 }
 
 private extension StateMachineTransition {
@@ -145,8 +166,8 @@ private extension StateMachineTransition {
     }
 
     /// Collects the listed effects, and separately the ones listed more than once: listing an effect twice is a bug.
-    static func _effects(_ first: IOEffect, _ rest: [IOEffect]) -> (effects: Set<IOEffect>, duplicates: Set<IOEffect>) {
-        ([first] + rest).reduce(into: (effects: Set<IOEffect>(), duplicates: Set<IOEffect>())) { listed, effect in
+    static func _effects(_ effects: [IOEffect]) -> (effects: Set<IOEffect>, duplicates: Set<IOEffect>) {
+        effects.reduce(into: (effects: Set<IOEffect>(), duplicates: Set<IOEffect>())) { listed, effect in
             let isNew = listed.effects.insert(effect).inserted
             if !isNew {
                 listed.duplicates.insert(effect)

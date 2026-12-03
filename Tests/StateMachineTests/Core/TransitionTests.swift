@@ -69,6 +69,45 @@ final class TransitionTests: XCTestCase {
         XCTAssertNotEqual(_Transition.effect(.tick("a"), .tick("a")), .effect(.tick("a")))
     }
     
+    func testEffectListMatchesVariadicEverywhere() {
+        let effects: [Ticker.IOEffect] = [.tick("a"), .tock("b")]
+
+        XCTAssertEqual(_Transition.effect(effects), .effect(.tick("a"), .tock("b")))
+        XCTAssertEqual(_Transition.cancel(.tick).effect(effects), .cancel(.tick).effect(.tick("a"), .tock("b")))
+        XCTAssertEqual(_Transition.state(_state).effect(effects), .state(_state).effect(.tick("a"), .tock("b")))
+        XCTAssertEqual(
+            _Transition.cancel(.tick).state(_state).effect(effects),
+            .cancel(.tick).state(_state).effect(.tick("a"), .tock("b"))
+        )
+    }
+
+    func testEmptyEffectListAddsNoEffects() {
+        let none: [Ticker.IOEffect] = []
+
+        XCTAssertEqual(_Transition.effect(none), .identity)
+        XCTAssertEqual(_Transition.cancel(.tick).effect(none), .cancel(.tick))
+        XCTAssertEqual(_Transition.state(_state).effect(none), .state(_state))
+        XCTAssertEqual(_Transition.cancel(.tick).state(_state).effect(none), .cancel(.tick).state(_state))
+    }
+
+    func testDuplicateInEffectListIsKeptOnceAndRecorded() {
+        let effects: [Ticker.IOEffect] = [.tick("a"), .tock("b"), .tick("a")]
+
+        XCTAssertEqual(
+            _Transition.effect(effects),
+            .defined(_Changes(effects: [.tick("a"), .tock("b")], duplicateEffects: [.tick("a")]))
+        )
+        XCTAssertEqual(
+            _Transition.cancel(.tick).state(_state).effect(effects),
+            .defined(_Changes(
+                cancelIDs: [.tick],
+                nextState: _state,
+                effects: [.tick("a"), .tock("b")],
+                duplicateEffects: [.tick("a")]
+            ))
+        )
+    }
+
     func testOrderWithinAPartDoesNotMatter() {
         XCTAssertEqual(_Transition.effect(.tick("a"), .tock("b")), .effect(.tock("b"), .tick("a")))
         XCTAssertEqual(_Transition.cancel(.tick, .tock), .cancel(.tock, .tick))
