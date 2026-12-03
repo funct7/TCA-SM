@@ -6,6 +6,14 @@
 
 TCA-SM enforces functional core/imperative shell architecture through type-level constraints in The Composable Architecture. It physically separates pure state transitions from IO effects, making architectural violations impossible rather than merely discouraged.
 
+## Requirements
+
+- Swift 6.1 or later (Xcode 16.3 or later). The package builds in the Swift 6 language mode.
+- iOS 16, macOS 13, tvOS 16 or watchOS 9 or later.
+- The Composable Architecture 1.26.1 or later.
+- swift-case-paths 1.7.1 or later.
+- swift-syntax 600.0.0 up to, but not including, 605.0.0.
+
 ## Core Architecture
 
 ### StateMachine Protocol
@@ -17,16 +25,12 @@ where Action == StateMachineEvent<Input, IOResult>, IOEffect.CancelID == CancelI
     associatedtype IOEffect : Sendable & Hashable & CancelableByID
     associatedtype IOResult : Sendable
     associatedtype CancelID : Hashable & Sendable
-    typealias IOResultStream = AsyncStream<IOResult>
 
     typealias Transition = StateMachineTransition<State, IOEffect, CancelID>
 
     static func reduceInput(_ state: State, _ input: Input) -> Transition
     static func reduceIOResult(_ state: State, _ ioResult: IOResult) -> Transition
-    func runIOEffect(_ ioEffect: IOEffect) -> IOResultStream
-
-    // Default: no children. @ComposableStateMachine generates it.
-    func reduceNested(into state: inout State, action: Action) -> Effect<Action>
+    func runIOEffect(_ ioEffect: IOEffect) -> IOEffectJob<IOResult>
 }
 ```
 
@@ -34,8 +38,8 @@ where Action == StateMachineEvent<Input, IOResult>, IOEffect.CancelID == CancelI
 
 - **Static reduce methods**: Enforce purity—no access to dependencies or instance state
 - **Instance runIOEffect**: Enables dependency injection for side effects
+- **IO jobs**: `runIOEffect` describes the work; the runtime starts it later, in the effect's own task (see IO Jobs)
 - **Transition value**: Reducers describe what should happen; `apply` runs it. State calculation never executes effects
-- **Children first**: the default `body` runs `reduceNested` (the nested children), then the state machine's own transition on the state they changed
 
 ### Why Static vs Instance Methods
 
@@ -48,16 +52,40 @@ struct MyFeature : StateMachine {
     static func reduceInput(_ state: State, _ input: Input) -> Transition { ... }
 
     // Instance = can access dependencies for side effects
-    func runIOEffect(_ ioEffect: IOEffect) -> IOResultStream {
-        AsyncStream { sender in
-            Task {
-                _ = await apiService.fetchData()  // ✅ Can access instance properties
-                sender.finish()
-            }
-        }
+    func runIOEffect(_ ioEffect: IOEffect) -> IOEffectJob<IOResult> {
+        .value { .fetched(await apiService.fetchData()) }  // ✅ Can access instance properties
     }
 }
 ```
+
+### IO Jobs
+
+`runIOEffect` returns an `IOEffectJob`: a description of the work, not the work itself. The runtime starts it when it runs the effect, in the effect's own task, after the transition's cancels. Nothing runs while a transition is applied, and cancelling the effect cancels that task.
+
+| Job | The closure | Results |
+|-----|-------------|---------|
+| `.value { … }` | returns its result | one |
+| `.stream { send in … }` | calls `await send(result)` for each | any number, until it returns or is cancelled |
+| `.run { … }` | does its work | none |
+
+```swift
+func runIOEffect(_ ioEffect: IOEffect) -> IOEffectJob<IOResult> {
+    switch ioEffect {
+    case .fetch(let id):
+        .value { .fetched(await TaskResult { try await api.fetch(id) }) }
+    case .observeEvents:
+        .stream { send in
+            for await event in events { await send(.received(event)) }
+        }
+    case .log(let message):
+        .run { await logger.log(message) }
+    }
+}
+```
+
+- Results sent after the effect is cancelled are dropped.
+- A state machine without effects (`IOEffect == Never`) gets `runIOEffect` for free, and one without results (`IOResult == Never`) gets `reduceIOResult`.
+- Start nothing in `runIOEffect` outside the job's closure: that code runs while the transition is applied.
 
 ## Actions
 
@@ -143,6 +171,8 @@ case (.loading, .search(let query)):
 
 Two actions sent in the same main-actor turn are a TCA timing edge case. If the first starts an effect and the second cancels its ID, the effect can still run: TCA registers a `.run` effect's cancel ID only when its task starts, after the turn ends, while the cancel runs at once. Plain TCA behaves the same, and `TestStore` hides it because each `await store.send` lets effects start. If results of a cancelled effect can arrive this way, check the state in `reduceIOResult` and return `.identity` for a result the state no longer expects.
 
+Effects of different events start in no guaranteed order. Each effect runs in its own task, and Swift does not promise that tasks start in the order they were created. Inputs from user taps arrive in separate turns, so their effects start well apart. It matters when events come together: two sends in one main-actor turn, or results arriving at once, such as two effects that finish together or a stream that yields several results. An input that depends on an earlier input's effects having started, or having been cancelled, must be sent in a later turn.
+
 ### Sequences of Effects
 
 The effects of one transition start together; there are no `merge`/`concat` combinators. Write a sequence in one of two ways:
@@ -177,7 +207,7 @@ Reports name cases, never values. The same names are public, for logs and traces
 | `Feature.cancelIDName(cancelID)` | `search` |
 | `StateMachineNames.caseName(of: value)` | any enum value, such as a field of a composed state: `StateMachineNames.caseName(of: state.mode)` |
 
-None of them includes associated values, which can hold personal data. A decorated state machine's effects are named after the effects they wrap (see Decorations).
+None of them includes associated values, which can hold personal data. An enum with a custom description (`CustomStringConvertible`) gives its type name for a case without associated values, because Swift offers no other way to read that case's name.
 
 ## Macros
 
@@ -199,6 +229,8 @@ struct MyFeature: StateMachine {
 ```swift
 typealias Action = StateMachineEvent<Input, IOResult>
 ```
+
+The generated members, here and from `@ComposableStateMachine`, take the struct's access: its own `public` or `package`, or, without a modifier of its own, that of the extension it is declared in (`public extension Namespace { @StateMachine struct Feature … }` is public).
 
 ## State Machine Composition
 
@@ -280,10 +312,10 @@ struct ParentFeature: StateMachine {
 }
 
 extension ParentFeature {
-    func runIOEffect(_ ioEffect: IOEffect) -> IOResultStream {
+    func runIOEffect(_ ioEffect: IOEffect) -> IOEffectJob<IOResult> {
         switch ioEffect {
         case .fetchData:
-            .single { .dataResult(.success("data")) }
+            .value { .dataResult(.success("data")) }
         }
     }
 }
@@ -390,17 +422,13 @@ enum IOResult {
 ### Generated Code
 
 The macro generates:
-1. **reduceNested** - runs `_nestedReducers`, a private property with a `NestedStateMachine` reducer for each child feature. The default `body` runs it first, then the parent's own transition, on the state the children changed
+1. **body** - `NestedStateMachine` reducers for each child feature, followed by the parent's own `Reduce`, which uses the library's `reduce` and `apply`
 2. **Effect mapping** - Child effects are automatically mapped to parent IOResults
 
 ```swift
 // Generated by @ComposableStateMachine
-func reduceNested(into state: inout State, action: Action) -> Effect<Action> {
-    _nestedReducers._reduce(into: &state, action: action)
-}
-
 @ReducerBuilder<State, Action>
-private var _nestedReducers: some Reducer<State, Action> {
+var body: some Reducer<State, Action> {
     NestedStateMachine<Self, CounterFeature>(
         state: \.counter,
         toChildAction: { (action: Action) -> CounterFeature.Action? in
@@ -429,6 +457,10 @@ private var _nestedReducers: some Reducer<State, Action> {
         },
         child: { PresetsFeature() }
     )
+
+    Reduce { state, action in
+        handle(action, state: &state)
+    }
 }
 ```
 
@@ -513,7 +545,7 @@ struct MapScreen: StateMachine {
 }
 ```
 
-`@ComposableStateMachine` generates a `NestedReducer` for the child. Without the macro, list it in `reduceNested` (see Composing Without the Macro):
+`@ComposableStateMachine` generates a `NestedReducer` for the child. Without the macro, write it in `body`, before the parent's own `Reduce`:
 
 ```swift
 NestedReducer<Self, MapReducer>(
@@ -536,32 +568,6 @@ NestedReducer<Self, MapReducer>(
 - The parent cannot send the child an action. To command it, change the child's state in a transition, or start an effect whose result is `.map(command)`: it is an IOResult, so it goes into the child.
 - The child's `Action` must be `Sendable`, because `Input` and `IOResult` are.
 
-### Composing Without the Macro
-
-Implement `reduceNested` with the children. The default `body` runs them first, then the parent's own transition:
-
-```swift
-func reduceNested(into state: inout State, action: Action) -> Effect<Action> {
-    CombineReducers {
-        NestedStateMachine<Self, PresetsFeature>(
-            state: \.presets,
-            toChildAction: { (action: Action) -> PresetsFeature.Action? in
-                if case .input(.presetsLoad) = action { return .input(.loadButtonTapped) }
-                if case .ioResult(.presetsResult(let childResult)) = action { return .ioResult(childResult) }
-                return nil
-            },
-            fromChildIOResult: { @Sendable (childResult: PresetsFeature.IOResult) -> IOResult in
-                .presetsResult(childResult)
-            },
-            child: { PresetsFeature() }
-        )
-    }
-    ._reduce(into: &state, action: action)
-}
-```
-
-A hand-written `body` that lists the children before `Reduce { handle(action, state: &state) }` also works, but can't be decorated: `Decorated` runs its base's `reduceNested`, not its `body`.
-
 ### Macro Orthogonality
 
 The macros are independent. Each generates different members:
@@ -569,13 +575,13 @@ The macros are independent. Each generates different members:
 | Macro | Purpose | Generates | Can Use Alone |
 |-------|---------|-----------|---------------|
 | `@StateMachine` | Action typealias | `Action` | ✅ Yes |
-| `@ComposableStateMachine` | State machine composition (nesting children) | `reduceNested`, `_nestedReducers` | ✅ Yes |
+| `@ComposableStateMachine` | State machine composition (nesting children) | `body` | ✅ Yes |
 
 **Nested children with parent effects**: write the parent's `runIOEffect` by hand, as in the example above.
 
 ```swift
 @StateMachine                // Generates Action typealias
-@ComposableStateMachine      // Generates reduceNested (the child reducers)
+@ComposableStateMachine      // Generates body (child reducers + parent Reduce)
 struct Feature: StateMachine {
     // ... nested children with @NestedState
     enum IOEffect { case fetchData }
@@ -611,16 +617,16 @@ enum IOResult {
     case profileResponse(Result<Profile, NetworkError>)
 }
 
-func runIOEffect(_ effect: IOEffect) -> IOResultStream {
+func runIOEffect(_ effect: IOEffect) -> IOEffectJob<IOResult> {
     switch effect {
     case let .authenticate(username, password):
         // Pure IO: execute the request and surface the outcome, no branching
-        .single {
+        .value {
             do { return .loginResponse(.success(try await api.login(username, password))) }
             catch { return .loginResponse(.failure(.network(error))) }
         }
     case let .fetchProfile(token):
-        .single {
+        .value {
             do { return .profileResponse(.success(try await api.fetchProfile(token))) }
             catch { return .profileResponse(.failure(.network(error))) }
         }
@@ -668,21 +674,20 @@ enum IOResult {
 }
 
 // Never:
-func runIOEffect(_ effect: IOEffect) throws -> IOResultStream  // ❌
+func runIOEffect(_ effect: IOEffect) throws -> IOEffectJob<IOResult>  // ❌
 ```
 
 ### 5. Decision Logic in Reducers
 
 ```swift
 // Wrong: Logic in IO
-func runIOEffect(_ effect: IOEffect) -> IOResultStream {
+func runIOEffect(_ effect: IOEffect) -> IOEffectJob<IOResult> {
     switch effect {
     case .fetchData(let useCache):
-        // if useCache && cache.hasData {  // ❌ Decision in IO
-        //     yield .dataFetched(cache.data)
-        // }
-        return AsyncStream { sender in
-            sender.finish()
+        .stream { send in
+            if useCache && cache.hasData {  // ❌ Decision in IO
+                await send(.dataFetched(cache.data))
+            }
         }
     }
 }
@@ -705,14 +710,14 @@ static func reduceInput(_ state: State, _ input: Input) -> Transition {
 A runtime is a `Store` that accepts only `Input`. Views send inputs; `IOResult`s stay inside the state machine.
 
 ```swift
-let runtime: Runtime<Feature> = Runtimes<Feature>.make(initialState: Feature.State()) {
-    Feature()._printChanges()  // the state machine itself, or any reducer wrapping it
-}
+let runtime = Runtimes.make(Feature(), initialState: Feature.State())  // a Runtime<Feature>
 
 runtime.send(.numberFactButtonTapped)  // an Input, not .input(...)
 ```
 
-- `Runtime<SM>` is `Store<SM.State, SM.Input>`, and `Runtimes<SM>.make` creates one.
+- `Runtime<SM>` is `Store<SM.State, SM.Input>`, and `Runtimes.make` creates one. `SM` is inferred from the state machine you pass.
+- The state machine is an `@autoclosure`: it is built inside the prepared dependencies (`withDependencies:`), as TCA's `Store` builds its reducer.
+- `make` takes the state machine itself, not a reducer wrapping it. To trace transitions, use a decoration (see Decorations).
 - `Runtimes` is `@MainActor`, like `Store`.
 
 Mistakes (see Reports) go to the runtime's error reporter. Pass your own to `make`. Every state machine in the runtime, nested children included, reports to it:
@@ -724,28 +729,23 @@ struct CrashlyticsErrorReporter: StateMachineErrorReporter {
     }
 }
 
-let runtime = Runtimes<Feature>.make(
+let runtime = Runtimes.make(
+    Feature(),
     initialState: Feature.State(),
     errorReporter: .combined(.runtimeWarning, CrashlyticsErrorReporter())
-) {
-    Feature()
-}
+)
 ```
 
 - `.runtimeWarning`, the default, reports with `reportIssue` (from Point-Free's IssueReporting, re-exported by TCA): a purple runtime warning in Xcode, a failure in tests, and a fault-level log otherwise.
 - `.combined(...)` reports to each of its reporters in order.
-- A `Store` or `TestStore` built without `Runtimes.make` uses `.runtimeWarning`, so in a test a mistake is a failure.
+- A `Store` or `TestStore` built without `Runtimes.make` uses `.runtimeWarning`, so in a test a mistake is a failure. It has no decorations.
 
 ### Standard Body Implementation
-
-The library's default `body`:
 
 ```swift
 var body: some Reducer<State, Action> {
     Reduce { state, action in
-        let nested = reduceNested(into: &state, action: action)  // the children first
-        let own = handle(action, state: &state)
-        return .merge(nested, own)
+        handle(action, state: &state)
     }
 }
 ```
@@ -756,57 +756,47 @@ Use `@ComposableStateMachine` (see State Machine Composition).
 
 ## Decorations
 
-A decoration adds effects to a state machine's transitions, such as analytics or a trace, without the state machine knowing. Like a reducer, its `effects(for:)` is pure: it decides from the transition alone. Its `run(_:)` does the IO, as an effect.
+A decoration adds effects to a state machine's transitions, such as analytics or a trace, without the state machine knowing. Like a reducer, its `effects(for:)` is pure: it decides from the transition alone. Its `run(_:)` does the IO, as an ordinary effect. Decorations belong to a runtime:
 
 ```swift
 struct FeatureAnalytics: StateMachineDecoration {
-    enum Effect: Hashable, Sendable {
+    enum DecorationEffect: Hashable, Sendable {
         case log(AnalyticsEvent)
     }
 
     let client: AnalyticsClient
 
     /// Pure: what this transition means for analytics.
-    static func effects(for context: TransitionContext<Feature>) -> Set<Effect> {
+    static func effects(for context: TransitionContext<Feature>) -> Set<DecorationEffect> {
         switch (context.oldState, context.event) {
         case (.loading, .ioResult(.loaded(.success))): [.log(.loadSucceeded)]
         default: []
         }
     }
 
-    /// IO, on the main actor, in event order. Sends nothing back.
-    func run(_ effect: Effect) {
+    /// IO, as an ordinary effect. Sends nothing back.
+    func run(_ effect: DecorationEffect) async {
         switch effect {
         case .log(let event): client.log(event)
         }
     }
 }
 
-let runtime: Runtime<Feature> = Runtimes<Feature>.make(initialState: Feature.State()) {
-    Decorated(Feature(), decoration: FeatureAnalytics(client: client))
-}
+let runtime = Runtimes.make(
+    Feature(),
+    initialState: Feature.State(),
+    decorations: [FeatureAnalytics(client: client), MapAnalytics(client: client)]
+)
 ```
 
-- **What it sees**: `TransitionContext` holds the `oldState`, the `event`, the transition's `changes`, and the computed `newState`. For a composed state machine, `oldState` already includes what its children did with the same event.
-- **Defined transitions only**: an `.undefined` transition stays `.undefined` and gets no decoration effects. It's reported as usual, under the base's name; a trace that wants a line for it gets it from the error reporter.
-- **Invisible to views and tests**: `Decorated` has the base's `State`, `Input` and `IOResult`, so `Runtime<Decorated<D>>` is `Runtime<Feature>`, and `Runtimes<Feature>.make` takes a `Decorated` in its closure. The feature's own tests keep testing `Feature`.
-- **Effects**: `Decorated.IOEffect` is `.base(effect)` or `.decoration(effect)`. Base effects keep their cancel IDs. Decoration effects have none, so the base's cancels don't stop them. Reports and `effectName` name the effects they wrap.
-- **Running**: `run(_:)` runs on the main actor after the transition is applied, in the order the events happened, so a trace's lines come out in order. It's synchronous: keep it short, and start a task for slow work (that task's order is its own).
+- **Where they apply**: each decoration applies to every state machine of its `Base` type in the runtime, nested children included. `apply` asks the runtime's decorations for each defined transition, the same way it reports mistakes. A decoration whose `Base` never runs in the runtime does nothing.
+- **What it sees**: `TransitionContext` holds the `oldState`, the `event`, the transition's `changes`, and the computed `newState`. For a composed state machine, `oldState` already includes what its children did with the same event; each child's own transitions go to the child's decorations.
+- **Defined transitions only**: an `.undefined` transition gets no decoration effects. It's reported as usual; a trace that wants a line for it gets it from the error reporter.
+- **Invisible to views and tests**: the state machine doesn't change, so its views and its own tests stay as they are. A `Store` or `TestStore` built without `Runtimes.make` has no decorations.
+- **Effects**: decoration effects have no cancel ID, so the state machine's cancels don't stop them. They send nothing back.
+- **Running**: `run(_:)` is an ordinary effect. It runs after the transition is applied, off the main actor, and may do I/O. Like any effects of different events, the decoration effects of events that come together may start in either order (see Cancellation), so a trace's lines can swap in a burst.
 - **Settings in the type**: `effects(for:)` is static, so it can't read the decoration's properties. Put settings such as a trace level in the type, for example as a generic parameter: `Trace<Feature, WithValues>`.
-- **Two decorations**: `FeatureAnalytics(client: client).combined(with: Trace<Feature, NamesOnly>())`. Both see the same transitions.
-- **Composition**: decorate each state machine at its own level. Decorate a child by providing it with `@NestedStateMachine`; its forwards keep naming the feature:
-
-  ```swift
-  @NestedState var map = MapFeature.State()
-  // ...
-  @NestedStateMachine
-  var map: Decorated<MapAnalytics> {
-      Decorated(MapFeature(), decoration: MapAnalytics(client: client))
-  }
-  ```
-
-  A decorated composed state machine runs its children first, then its own decorated transition.
-- **Testing**: test `effects(for:)` on its own, with a transition from the feature:
+- **Testing**: test `effects(for:)` on its own, with a transition from the state machine:
 
   ```swift
   guard case .defined(let changes) = Feature.reduce(state, event) else { return XCTFail() }
@@ -833,10 +823,10 @@ func testStateTransitions() {
 struct Feature: StateMachine {
     let fetch: @Sendable (Int) async throws -> String
 
-    func runIOEffect(_ effect: IOEffect) -> IOResultStream {
+    func runIOEffect(_ effect: IOEffect) -> IOEffectJob<IOResult> {
         switch effect {
         case .fetch(let id):
-            .single {
+            .value {
                 do { return .fetched(.success(try await fetch(id))) }
                 catch { return .fetched(.failure(error)) }
             }
@@ -873,19 +863,12 @@ static func reduceInput(_ state: State, _ input: Input) -> Transition {
         return .state(.loading).effect(.fetchData)
 }
 
-func runIOEffect(_ effect: IOEffect) -> IOResultStream {
+func runIOEffect(_ effect: IOEffect) -> IOEffectJob<IOResult> {
     switch effect {
     case .fetchData:
-        return AsyncStream { sender in
-            Task {
-                do {
-                    let data = try await api.fetch()
-                    sender.yield(.dataFetched(data))
-                } catch {
-                    sender.yield(.fetchFailed(error))
-                }
-                sender.finish()
-            }
+        .value {
+            do { return .dataFetched(try await api.fetch()) }
+            catch { return .fetchFailed(error) }
         }
     }
 }

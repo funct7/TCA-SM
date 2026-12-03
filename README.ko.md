@@ -6,6 +6,14 @@
 
 TCA-SM은 The Composable Architecture 내에서 타입 레벨 제약(type-level constraints)을 통해 **함수형 코어/명령형 셸(functional core/imperative shell)** 아키텍처를 강제합니다. 이는 순수한 상태 전이(pure state transitions)와 IO 이펙트(IO effects)를 물리적으로 분리하여, 아키텍처 위반을 단순히 권장하지 않는 수준을 넘어 불가능하게 만듭니다.
 
+## 요구 사항 (Requirements)
+
+- Swift 6.1 이상(Xcode 16.3 이상). 패키지는 Swift 6 언어 모드로 빌드됩니다.
+- iOS 16, macOS 13, tvOS 16, watchOS 9 이상.
+- The Composable Architecture 1.26.1 이상.
+- swift-case-paths 1.7.1 이상.
+- swift-syntax 600.0.0 이상, 605.0.0 미만.
+
 ## 핵심 아키텍처 (Core Architecture)
 
 ### StateMachine 프로토콜
@@ -17,16 +25,12 @@ where Action == StateMachineEvent<Input, IOResult>, IOEffect.CancelID == CancelI
     associatedtype IOEffect : Sendable & Hashable & CancelableByID
     associatedtype IOResult : Sendable
     associatedtype CancelID : Hashable & Sendable
-    typealias IOResultStream = AsyncStream<IOResult>
 
     typealias Transition = StateMachineTransition<State, IOEffect, CancelID>
 
     static func reduceInput(_ state: State, _ input: Input) -> Transition
     static func reduceIOResult(_ state: State, _ ioResult: IOResult) -> Transition
-    func runIOEffect(_ ioEffect: IOEffect) -> IOResultStream
-
-    // 기본값: 자식 없음. @ComposableStateMachine이 생성합니다.
-    func reduceNested(into state: inout State, action: Action) -> Effect<Action>
+    func runIOEffect(_ ioEffect: IOEffect) -> IOEffectJob<IOResult>
 }
 ```
 
@@ -34,8 +38,8 @@ where Action == StateMachineEvent<Input, IOResult>, IOEffect.CancelID == CancelI
 
 - **정적(Static) reduce 메서드**: 순수성(purity)을 강제합니다. 의존성(dependency)이나 인스턴스 상태에 접근할 수 없습니다.
 - **인스턴스(Instance) runIOEffect**: 사이드 이펙트(side effects)를 위한 의존성 주입(dependency injection)을 가능하게 합니다.
+- **IO 잡**: `runIOEffect`는 할 일을 기술하고, 런타임이 나중에 이펙트 자신의 태스크에서 시작합니다("IO 잡" 참고).
 - **Transition 값**: 리듀서는 무엇이 일어나야 하는지 기술하고, `apply`가 이를 실행합니다. 상태 계산 중에는 이펙트가 실행되지 않습니다.
-- **자식이 먼저**: 기본 `body`는 `reduceNested`(중첩된 자식들)를 먼저 실행하고, 자식들이 바꾼 상태에 상태 머신 자신의 전이를 실행합니다.
 
 ### 왜 정적 메서드 대 인스턴스 메서드인가 (Why Static vs Instance Methods)
 
@@ -48,16 +52,40 @@ struct MyFeature : StateMachine {
     static func reduceInput(_ state: State, _ input: Input) -> Transition { ... }
 
     // Instance = 사이드 이펙트를 위해 의존성 접근 가능
-    func runIOEffect(_ ioEffect: IOEffect) -> IOResultStream {
-        AsyncStream { sender in
-            Task {
-                _ = await apiService.fetchData()  // ✅ 인스턴스 프로퍼티 접근 가능
-                sender.finish()
-            }
-        }
+    func runIOEffect(_ ioEffect: IOEffect) -> IOEffectJob<IOResult> {
+        .value { .fetched(await apiService.fetchData()) }  // ✅ 인스턴스 프로퍼티 접근 가능
     }
 }
 ```
+
+### IO 잡 (IO Jobs)
+
+`runIOEffect`는 `IOEffectJob`을 돌려줍니다. 일 자체가 아니라 할 일에 대한 기술입니다. 런타임은 이펙트를 실행할 때, 이펙트 자신의 태스크에서 전이의 취소가 끝난 뒤에 이를 시작합니다. 전이가 적용되는 동안에는 아무것도 실행되지 않으며, 이펙트를 취소하면 그 태스크가 취소됩니다.
+
+| 잡 | 클로저 | 결과 |
+|----|--------|------|
+| `.value { … }` | 결과를 돌려줌 | 하나 |
+| `.stream { send in … }` | 결과마다 `await send(result)` 호출 | 몇 개든, 클로저가 끝나거나 취소될 때까지 |
+| `.run { … }` | 할 일을 함 | 없음 |
+
+```swift
+func runIOEffect(_ ioEffect: IOEffect) -> IOEffectJob<IOResult> {
+    switch ioEffect {
+    case .fetch(let id):
+        .value { .fetched(await TaskResult { try await api.fetch(id) }) }
+    case .observeEvents:
+        .stream { send in
+            for await event in events { await send(.received(event)) }
+        }
+    case .log(let message):
+        .run { await logger.log(message) }
+    }
+}
+```
+
+- 이펙트가 취소된 뒤에 보낸 결과는 버려집니다.
+- 이펙트가 없는 상태 머신(`IOEffect == Never`)은 `runIOEffect`를, 결과가 없는 상태 머신(`IOResult == Never`)은 `reduceIOResult`를 자동으로 얻습니다.
+- 잡의 클로저 밖, `runIOEffect` 안에서는 아무것도 시작하지 마십시오. 그 코드는 전이가 적용되는 동안 실행됩니다.
 
 ## 액션 (Actions)
 
@@ -143,6 +171,8 @@ case (.loading, .search(let query)):
 
 같은 메인 액터 턴에 보낸 두 액션은 TCA의 타이밍 예외 상황입니다. 첫 액션이 이펙트를 시작하고 두 번째 액션이 그 ID를 취소해도 이펙트가 실행될 수 있습니다. TCA는 `.run` 이펙트의 취소 ID를 그 태스크가 시작될 때, 즉 턴이 끝난 뒤에 등록하지만, 취소는 즉시 실행되기 때문입니다. 순수 TCA도 똑같이 동작하며, `TestStore`에서는 `await store.send`가 매번 이펙트를 시작시키므로 드러나지 않습니다. 취소된 이펙트의 결과가 이렇게 도착할 수 있다면, `reduceIOResult`에서 상태를 확인해 더 이상 기다리지 않는 결과에는 `.identity`를 반환하십시오.
 
+서로 다른 이벤트의 이펙트가 시작되는 순서는 보장되지 않습니다. 각 이펙트는 자기 태스크에서 실행되며, Swift는 태스크가 만들어진 순서대로 시작된다고 약속하지 않습니다. 사용자의 탭으로 들어오는 입력은 서로 다른 턴에 도착하므로, 그 이펙트들은 충분한 간격을 두고 시작됩니다. 문제가 되는 것은 이벤트가 함께 올 때입니다: 한 메인 액터 턴에 보낸 두 send, 또는 동시에 도착한 결과들(함께 끝난 두 이펙트, 여러 결과를 내는 스트림 등). 앞선 입력의 이펙트가 시작되었거나 취소되었다는 것에 기대는 입력은 다음 턴에 보내야 합니다.
+
 ### 이펙트의 순차 실행 (Sequences of Effects)
 
 한 전이의 이펙트들은 함께 시작합니다. `merge`/`concat` 조합기는 없습니다. 순차 실행은 다음 두 가지 중 하나로 작성합니다:
@@ -177,7 +207,7 @@ case (.loading, .search(let query)):
 | `Feature.cancelIDName(cancelID)` | `search` |
 | `StateMachineNames.caseName(of: value)` | 모든 열거형 값. 예를 들어 합성된 상태의 필드: `StateMachineNames.caseName(of: state.mode)` |
 
-어느 것도 연관 값을 담지 않습니다. 연관 값에는 개인정보가 있을 수 있기 때문입니다. 데코레이션된 상태 머신의 이펙트는 감싼 이펙트의 이름을 씁니다("데코레이션" 참고).
+어느 것도 연관 값을 담지 않습니다. 연관 값에는 개인정보가 있을 수 있기 때문입니다. 설명을 직접 정의한 열거형(`CustomStringConvertible`)은 연관 값이 없는 케이스에 대해 타입 이름을 돌려줍니다. Swift에는 그 케이스의 이름을 읽을 다른 방법이 없기 때문입니다.
 
 ## 매크로 (Macros)
 
@@ -199,6 +229,8 @@ struct MyFeature: StateMachine {
 ```swift
 typealias Action = StateMachineEvent<Input, IOResult>
 ```
+
+여기서와 `@ComposableStateMachine`이 생성하는 멤버는 구조체의 접근 수준을 따릅니다. 구조체 자신의 `public`이나 `package`, 또는 자신의 수정자가 없으면 선언된 익스텐션의 접근 수준입니다(`public extension Namespace { @StateMachine struct Feature … }`는 public).
 
 ## 상태 머신 합성 (State Machine Composition)
 
@@ -280,10 +312,10 @@ struct ParentFeature: StateMachine {
 }
 
 extension ParentFeature {
-    func runIOEffect(_ ioEffect: IOEffect) -> IOResultStream {
+    func runIOEffect(_ ioEffect: IOEffect) -> IOEffectJob<IOResult> {
         switch ioEffect {
         case .fetchData:
-            .single { .dataResult(.success("data")) }
+            .value { .dataResult(.success("data")) }
         }
     }
 }
@@ -390,17 +422,13 @@ enum IOResult {
 ### 생성된 코드 (Generated Code)
 
 매크로가 생성하는 것:
-1. **reduceNested** - 각 자식 기능에 대한 `NestedStateMachine` 리듀서를 담은 private 프로퍼티 `_nestedReducers`를 실행합니다. 기본 `body`가 이를 먼저 실행하고, 자식들이 바꾼 상태에 부모 자신의 전이를 실행합니다
+1. **body** - 각 자식 기능에 대한 `NestedStateMachine` 리듀서들과, 그 뒤에 라이브러리의 `reduce`와 `apply`를 사용하는 부모 자신의 `Reduce`
 2. **이펙트 매핑** - 자식 이펙트가 부모 IOResult로 자동 매핑됨
 
 ```swift
 // @ComposableStateMachine이 생성함
-func reduceNested(into state: inout State, action: Action) -> Effect<Action> {
-    _nestedReducers._reduce(into: &state, action: action)
-}
-
 @ReducerBuilder<State, Action>
-private var _nestedReducers: some Reducer<State, Action> {
+var body: some Reducer<State, Action> {
     NestedStateMachine<Self, CounterFeature>(
         state: \.counter,
         toChildAction: { (action: Action) -> CounterFeature.Action? in
@@ -429,6 +457,10 @@ private var _nestedReducers: some Reducer<State, Action> {
         },
         child: { PresetsFeature() }
     )
+
+    Reduce { state, action in
+        handle(action, state: &state)
+    }
 }
 ```
 
@@ -513,7 +545,7 @@ struct MapScreen: StateMachine {
 }
 ```
 
-`@ComposableStateMachine`은 자식을 위한 `NestedReducer`를 생성합니다. 매크로 없이 쓰려면 `reduceNested`에 나열합니다("매크로 없이 합성하기" 참고):
+`@ComposableStateMachine`은 자식을 위한 `NestedReducer`를 생성합니다. 매크로 없이 쓰려면 `body`에서 부모 자신의 `Reduce`보다 앞에 작성합니다:
 
 ```swift
 NestedReducer<Self, MapReducer>(
@@ -536,32 +568,6 @@ NestedReducer<Self, MapReducer>(
 - 부모는 자식에게 액션을 보낼 수 없습니다. 자식에게 명령하려면 전이에서 자식의 상태를 바꾸거나, 결과가 `.map(command)`인 이펙트를 시작합니다. 그 결과는 IOResult이므로 자식에게 들어갑니다.
 - `Input`과 `IOResult`가 `Sendable`이어야 하므로 자식의 `Action`도 `Sendable`이어야 합니다.
 
-### 매크로 없이 합성하기 (Composing Without the Macro)
-
-자식들로 `reduceNested`를 구현합니다. 기본 `body`가 이를 먼저 실행하고, 그다음 부모 자신의 전이를 실행합니다:
-
-```swift
-func reduceNested(into state: inout State, action: Action) -> Effect<Action> {
-    CombineReducers {
-        NestedStateMachine<Self, PresetsFeature>(
-            state: \.presets,
-            toChildAction: { (action: Action) -> PresetsFeature.Action? in
-                if case .input(.presetsLoad) = action { return .input(.loadButtonTapped) }
-                if case .ioResult(.presetsResult(let childResult)) = action { return .ioResult(childResult) }
-                return nil
-            },
-            fromChildIOResult: { @Sendable (childResult: PresetsFeature.IOResult) -> IOResult in
-                .presetsResult(childResult)
-            },
-            child: { PresetsFeature() }
-        )
-    }
-    ._reduce(into: &state, action: action)
-}
-```
-
-자식들을 `Reduce { handle(action, state: &state) }`보다 앞에 나열한 직접 작성한 `body`도 동작하지만, 데코레이션할 수 없습니다. `Decorated`는 base의 `body`가 아니라 `reduceNested`를 실행하기 때문입니다.
-
 ### 매크로 직교성 (Macro Orthogonality)
 
 매크로들은 서로 독립적입니다. 각각 다른 멤버를 생성합니다:
@@ -569,13 +575,13 @@ func reduceNested(into state: inout State, action: Action) -> Effect<Action> {
 | 매크로 | 목적 | 생성하는 것 | 단독 사용 가능 |
 |-------|---------|-----------|---------------|
 | `@StateMachine` | Action 타입 별칭 | `Action` | ✅ 예 |
-| `@ComposableStateMachine` | 상태 머신 합성 (자식 중첩) | `reduceNested`, `_nestedReducers` | ✅ 예 |
+| `@ComposableStateMachine` | 상태 머신 합성 (자식 중첩) | `body` | ✅ 예 |
 
 **부모 이펙트가 있는 중첩 자식**: 위 예제처럼 부모의 `runIOEffect`를 직접 작성합니다.
 
 ```swift
 @StateMachine                // Action 타입 별칭 생성
-@ComposableStateMachine      // reduceNested 생성 (자식 리듀서)
+@ComposableStateMachine      // body 생성 (자식 리듀서 + 부모 Reduce)
 struct Feature: StateMachine {
     // ... @NestedState로 중첩된 자식들
     enum IOEffect { case fetchData }
@@ -611,16 +617,16 @@ enum IOResult {
     case profileResponse(Result<Profile, NetworkError>)
 }
 
-func runIOEffect(_ effect: IOEffect) -> IOResultStream {
+func runIOEffect(_ effect: IOEffect) -> IOEffectJob<IOResult> {
     switch effect {
     case let .authenticate(username, password):
         // 순수 IO: 요청을 실행하고 결과를 표출, 분기 없음
-        .single {
+        .value {
             do { return .loginResponse(.success(try await api.login(username, password))) }
             catch { return .loginResponse(.failure(.network(error))) }
         }
     case let .fetchProfile(token):
-        .single {
+        .value {
             do { return .profileResponse(.success(try await api.fetchProfile(token))) }
             catch { return .profileResponse(.failure(.network(error))) }
         }
@@ -668,21 +674,20 @@ enum IOResult {
 }
 
 // 절대 금지:
-func runIOEffect(_ effect: IOEffect) throws -> IOResultStream  // ❌
+func runIOEffect(_ effect: IOEffect) throws -> IOEffectJob<IOResult>  // ❌
 ```
 
 ### 5. 리듀서 내의 의사결정 로직 (Decision Logic in Reducers)
 
 ```swift
 // 틀림: IO 내에 로직 존재
-func runIOEffect(_ effect: IOEffect) -> IOResultStream {
+func runIOEffect(_ effect: IOEffect) -> IOEffectJob<IOResult> {
     switch effect {
     case .fetchData(let useCache):
-        // if useCache && cache.hasData {  // ❌ IO 내의 의사결정
-        //     yield .dataFetched(cache.data)
-        // }
-        return AsyncStream { sender in
-            sender.finish()
+        .stream { send in
+            if useCache && cache.hasData {  // ❌ IO 내의 의사결정
+                await send(.dataFetched(cache.data))
+            }
         }
     }
 }
@@ -705,14 +710,14 @@ static func reduceInput(_ state: State, _ input: Input) -> Transition {
 런타임은 `Input`만 받는 `Store`입니다. 뷰는 입력을 보내고, `IOResult`는 상태 머신 내부에 머뭅니다.
 
 ```swift
-let runtime: Runtime<Feature> = Runtimes<Feature>.make(initialState: Feature.State()) {
-    Feature()._printChanges()  // 상태 머신 자체, 또는 이를 감싸는 어떤 리듀서든 가능
-}
+let runtime = Runtimes.make(Feature(), initialState: Feature.State())  // Runtime<Feature>
 
 runtime.send(.numberFactButtonTapped)  // .input(...)이 아닌 Input
 ```
 
-- `Runtime<SM>`은 `Store<SM.State, SM.Input>`이며, `Runtimes<SM>.make`가 이를 만듭니다.
+- `Runtime<SM>`은 `Store<SM.State, SM.Input>`이며, `Runtimes.make`가 이를 만듭니다. `SM`은 넘긴 상태 머신에서 추론됩니다.
+- 상태 머신은 `@autoclosure`입니다. TCA의 `Store`가 리듀서를 만들 때처럼, 준비된 의존성(`withDependencies:`) 안에서 만들어집니다.
+- `make`는 상태 머신을 감싸는 리듀서가 아니라 상태 머신 자체를 받습니다. 전이를 트레이스하려면 데코레이션을 사용하십시오("데코레이션" 참고).
 - `Runtimes`는 `Store`와 마찬가지로 `@MainActor`입니다.
 
 실수(보고 참고)는 런타임의 에러 리포터로 갑니다. `make`에 직접 만든 리포터를 넘기면, 중첩된 자식을 포함해 런타임 안의 모든 상태 머신이 그 리포터로 보고합니다:
@@ -724,28 +729,23 @@ struct CrashlyticsErrorReporter: StateMachineErrorReporter {
     }
 }
 
-let runtime = Runtimes<Feature>.make(
+let runtime = Runtimes.make(
+    Feature(),
     initialState: Feature.State(),
     errorReporter: .combined(.runtimeWarning, CrashlyticsErrorReporter())
-) {
-    Feature()
-}
+)
 ```
 
 - 기본값인 `.runtimeWarning`은 `reportIssue`(Point-Free의 IssueReporting, TCA가 재수출)로 보고합니다. Xcode에서는 보라색 런타임 경고, 테스트에서는 실패, 그 외에는 fault 레벨 로그로 나타납니다.
 - `.combined(...)`는 각 리포터에 순서대로 보고합니다.
-- `Runtimes.make` 없이 만든 `Store`나 `TestStore`는 `.runtimeWarning`을 사용하므로, 테스트에서 실수는 실패가 됩니다.
+- `Runtimes.make` 없이 만든 `Store`나 `TestStore`는 `.runtimeWarning`을 사용하므로, 테스트에서 실수는 실패가 됩니다. 데코레이션도 없습니다.
 
 ### 표준 Body 구현 (Standard Body Implementation)
-
-라이브러리의 기본 `body`:
 
 ```swift
 var body: some Reducer<State, Action> {
     Reduce { state, action in
-        let nested = reduceNested(into: &state, action: action)  // 자식이 먼저
-        let own = handle(action, state: &state)
-        return .merge(nested, own)
+        handle(action, state: &state)
     }
 }
 ```
@@ -756,57 +756,47 @@ var body: some Reducer<State, Action> {
 
 ## 데코레이션 (Decorations)
 
-데코레이션은 상태 머신이 모르게, 분석(analytics)이나 트레이스 같은 이펙트를 상태 머신의 전이에 더합니다. 리듀서처럼 `effects(for:)`는 순수 함수이며 전이만 보고 결정합니다. IO는 `run(_:)`이 이펙트로 수행합니다.
+데코레이션은 상태 머신이 모르게, 분석(analytics)이나 트레이스 같은 이펙트를 상태 머신의 전이에 더합니다. 리듀서처럼 `effects(for:)`는 순수 함수이며 전이만 보고 결정합니다. IO는 `run(_:)`이 일반 이펙트로 수행합니다. 데코레이션은 런타임에 속합니다:
 
 ```swift
 struct FeatureAnalytics: StateMachineDecoration {
-    enum Effect: Hashable, Sendable {
+    enum DecorationEffect: Hashable, Sendable {
         case log(AnalyticsEvent)
     }
 
     let client: AnalyticsClient
 
     /// 순수 함수: 이 전이가 분석에서 무엇을 뜻하는지.
-    static func effects(for context: TransitionContext<Feature>) -> Set<Effect> {
+    static func effects(for context: TransitionContext<Feature>) -> Set<DecorationEffect> {
         switch (context.oldState, context.event) {
         case (.loading, .ioResult(.loaded(.success))): [.log(.loadSucceeded)]
         default: []
         }
     }
 
-    /// IO. 메인 액터에서 이벤트 순서대로 실행됩니다. 아무것도 돌려보내지 않습니다.
-    func run(_ effect: Effect) {
+    /// IO. 일반 이펙트로 실행됩니다. 아무것도 돌려보내지 않습니다.
+    func run(_ effect: DecorationEffect) async {
         switch effect {
         case .log(let event): client.log(event)
         }
     }
 }
 
-let runtime: Runtime<Feature> = Runtimes<Feature>.make(initialState: Feature.State()) {
-    Decorated(Feature(), decoration: FeatureAnalytics(client: client))
-}
+let runtime = Runtimes.make(
+    Feature(),
+    initialState: Feature.State(),
+    decorations: [FeatureAnalytics(client: client), MapAnalytics(client: client)]
+)
 ```
 
-- **보는 것**: `TransitionContext`는 `oldState`, `event`, 전이의 `changes`, 그리고 계산된 `newState`를 담습니다. 합성된 상태 머신에서 `oldState`에는 같은 이벤트로 자식들이 한 일이 이미 반영되어 있습니다.
-- **정의된 전이만**: `.undefined` 전이는 `.undefined`로 남고 데코레이션 이펙트를 받지 않습니다. 평소처럼 base의 이름으로 보고되며, 그 전이에 대한 트레이스 줄은 에러 리포터에서 만듭니다.
-- **뷰와 테스트에는 보이지 않음**: `Decorated`는 base의 `State`, `Input`, `IOResult`를 그대로 가지므로 `Runtime<Decorated<D>>`는 `Runtime<Feature>`이고, `Runtimes<Feature>.make`의 클로저에 `Decorated`를 넣을 수 있습니다. 기능 자체의 테스트는 계속 `Feature`를 테스트합니다.
-- **이펙트**: `Decorated.IOEffect`는 `.base(effect)` 또는 `.decoration(effect)`입니다. base 이펙트는 자신의 취소 ID를 유지합니다. 데코레이션 이펙트에는 취소 ID가 없으므로 base의 취소로 멈추지 않습니다. 보고와 `effectName`은 감싼 이펙트의 이름을 씁니다.
-- **실행**: `run(_:)`은 전이가 적용된 뒤 메인 액터에서, 이벤트가 일어난 순서대로 실행되므로 트레이스의 줄이 순서대로 나옵니다. 동기 함수이므로 짧게 유지하고, 느린 작업은 태스크를 시작하십시오(그 태스크의 순서는 따로 정해집니다).
+- **적용 범위**: 각 데코레이션은 런타임 안에서, 중첩된 자식을 포함해 `Base` 타입인 모든 상태 머신에 적용됩니다. `apply`는 실수를 보고하는 것과 같은 방식으로, 정의된 전이마다 런타임의 데코레이션에 이펙트를 묻습니다. `Base`가 그 런타임에서 실행되지 않는 데코레이션은 아무 일도 하지 않습니다.
+- **보는 것**: `TransitionContext`는 `oldState`, `event`, 전이의 `changes`, 그리고 계산된 `newState`를 담습니다. 합성된 상태 머신에서 `oldState`에는 같은 이벤트로 자식들이 한 일이 이미 반영되어 있으며, 자식 자신의 전이는 자식의 데코레이션으로 갑니다.
+- **정의된 전이만**: `.undefined` 전이는 데코레이션 이펙트를 받지 않습니다. 평소처럼 보고되며, 그 전이에 대한 트레이스 줄은 에러 리포터에서 만듭니다.
+- **뷰와 테스트에는 보이지 않음**: 상태 머신은 바뀌지 않으므로 뷰와 기능 자체의 테스트는 그대로입니다. `Runtimes.make` 없이 만든 `Store`나 `TestStore`에는 데코레이션이 없습니다.
+- **이펙트**: 데코레이션 이펙트에는 취소 ID가 없으므로 상태 머신의 취소로 멈추지 않습니다. 아무것도 돌려보내지 않습니다.
+- **실행**: `run(_:)`은 일반 이펙트입니다. 전이가 적용된 뒤 메인 액터 밖에서 실행되며 I/O를 해도 됩니다. 서로 다른 이벤트의 이펙트가 모두 그렇듯, 함께 온 이벤트들의 데코레이션 이펙트는 어느 순서로든 시작될 수 있으므로("취소" 참고), 트레이스의 줄이 몰려서 올 때 순서가 바뀔 수 있습니다.
 - **설정은 타입에**: `effects(for:)`는 정적 함수라 데코레이션의 프로퍼티를 읽을 수 없습니다. 트레이스 레벨 같은 설정은 타입에 둡니다. 예를 들어 제네릭 매개변수로: `Trace<Feature, WithValues>`.
-- **데코레이션 두 개**: `FeatureAnalytics(client: client).combined(with: Trace<Feature, NamesOnly>())`. 둘 다 같은 전이를 봅니다.
-- **합성**: 각 상태 머신을 자기 수준에서 데코레이션합니다. 자식은 `@NestedStateMachine`으로 제공해 데코레이션하며, 전달(forward)은 계속 기능을 가리킵니다:
-
-  ```swift
-  @NestedState var map = MapFeature.State()
-  // ...
-  @NestedStateMachine
-  var map: Decorated<MapAnalytics> {
-      Decorated(MapFeature(), decoration: MapAnalytics(client: client))
-  }
-  ```
-
-  데코레이션된 합성 상태 머신은 자식들을 먼저 실행하고, 그다음 자신의 데코레이션된 전이를 실행합니다.
-- **테스트**: `effects(for:)`를 기능의 전이로 따로 테스트합니다:
+- **테스트**: `effects(for:)`를 상태 머신의 전이로 따로 테스트합니다:
 
   ```swift
   guard case .defined(let changes) = Feature.reduce(state, event) else { return XCTFail() }
@@ -833,10 +823,10 @@ func testStateTransitions() {
 struct Feature: StateMachine {
     let fetch: @Sendable (Int) async throws -> String
 
-    func runIOEffect(_ effect: IOEffect) -> IOResultStream {
+    func runIOEffect(_ effect: IOEffect) -> IOEffectJob<IOResult> {
         switch effect {
         case .fetch(let id):
-            .single {
+            .value {
                 do { return .fetched(.success(try await fetch(id))) }
                 catch { return .fetched(.failure(error)) }
             }
@@ -873,19 +863,12 @@ static func reduceInput(_ state: State, _ input: Input) -> Transition {
         return .state(.loading).effect(.fetchData)
 }
 
-func runIOEffect(_ effect: IOEffect) -> IOResultStream {
+func runIOEffect(_ effect: IOEffect) -> IOEffectJob<IOResult> {
     switch effect {
     case .fetchData:
-        return AsyncStream { sender in
-            Task {
-                do {
-                    let data = try await api.fetch()
-                    sender.yield(.dataFetched(data))
-                } catch {
-                    sender.yield(.fetchFailed(error))
-                }
-                sender.finish()
-            }
+        .value {
+            do { return .dataFetched(try await api.fetch()) }
+            catch { return .fetchFailed(error) }
         }
     }
 }

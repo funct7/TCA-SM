@@ -1,0 +1,212 @@
+import ComposableArchitecture
+import StateMachine
+
+/// A plain TCA reducer shaped like a map view's reducer: no effects, and a view that sends both commands and
+/// delegate actions.
+struct MapReducer: Reducer {
+    struct State: Equatable {
+        var zoom = 0
+        var pois: [String] = []
+    }
+
+    enum Action: Equatable, Sendable {
+        case zoom(Int)
+        case inside(Inside)
+        case delegate(Delegate)
+
+        enum Inside: Equatable, Sendable {
+            case updatePois([String])
+        }
+
+        enum Delegate: Equatable, Sendable {
+            case poiTapped(String)
+        }
+    }
+
+    var body: some Reducer<State, Action> {
+        Reduce { state, action in
+            switch action {
+            case .zoom(let zoom):
+                state.zoom = zoom
+            case .inside(.updatePois(let pois)):
+                state.pois = pois
+            case .delegate:
+                break
+            }
+            return .none
+        }
+    }
+}
+
+/// A state machine with a `MapReducer` child, composed by hand.
+@StateMachine
+struct MapScreen: StateMachine {
+    @ObservableState
+    struct State: Equatable {
+        var map = MapReducer.State()
+        var selectedPOI: String?
+    }
+
+    @CasePathable
+    enum Input: Sendable, Equatable {
+        case map(MapReducer.Action)
+    }
+
+    typealias CancelID = Never
+    typealias IOEffect = Never
+
+    enum IOResult: Sendable, Equatable {
+        case map(MapReducer.Action)
+    }
+
+    static func reduceInput(_ state: State, _ input: Input) -> Transition {
+        switch input {
+        case .map(.delegate(.poiTapped(let id))):
+            .state(State(map: state.map, selectedPOI: id))
+        case .map:
+            .identity
+        }
+    }
+
+    static func reduceIOResult(_ state: State, _ ioResult: IOResult) -> Transition {
+        .identity
+    }
+
+    var body: some Reducer<State, Action> {
+        NestedReducer<Self, MapReducer>(
+            state: \.map,
+            toChildAction: { action in
+                switch action {
+                case .input(.map(let childAction)), .ioResult(.map(let childAction)): childAction
+                }
+            },
+            fromChildAction: { childAction in .map(childAction) },
+            child: { MapReducer() }
+        )
+        Reduce { state, action in
+            handle(action, state: &state)
+        }
+    }
+}
+
+/// A plain TCA reducer whose effects send actions: a result, then a delegate action.
+struct SearchReducer: Reducer {
+    struct State: Equatable {
+        var query = ""
+        var results: [String] = []
+    }
+
+    enum Action: Equatable, Sendable {
+        case search(String)
+        case loaded([String])
+        case delegate(Delegate)
+
+        enum Delegate: Equatable, Sendable {
+            case found(Int)
+        }
+    }
+
+    var body: some Reducer<State, Action> {
+        Reduce { state, action in
+            switch action {
+            case .search(let query):
+                state.query = query
+                return .run { send in
+                    await send(.loaded([query + "1", query + "2"]))
+                }
+            case .loaded(let results):
+                state.results = results
+                return .send(.delegate(.found(results.count)))
+            case .delegate:
+                return .none
+            }
+        }
+    }
+}
+
+/// A state machine with a `SearchReducer` child, composed by hand.
+@StateMachine
+struct SearchScreen: StateMachine {
+    struct State: Equatable {
+        var search = SearchReducer.State()
+        var foundCount: Int?
+    }
+
+    @CasePathable
+    enum Input: Sendable, Equatable {
+        case search(SearchReducer.Action)
+    }
+
+    typealias CancelID = Never
+    typealias IOEffect = Never
+
+    enum IOResult: Sendable, Equatable {
+        case search(SearchReducer.Action)
+    }
+
+    static func reduceInput(_ state: State, _ input: Input) -> Transition {
+        .identity
+    }
+
+    static func reduceIOResult(_ state: State, _ ioResult: IOResult) -> Transition {
+        switch ioResult {
+        case .search(.delegate(.found(let count))):
+            .state(State(search: state.search, foundCount: count))
+        case .search:
+            .identity
+        }
+    }
+
+    var body: some Reducer<State, Action> {
+        NestedReducer<Self, SearchReducer>(
+            state: \.search,
+            toChildAction: { action in
+                switch action {
+                case .input(.search(let childAction)), .ioResult(.search(let childAction)): childAction
+                }
+            },
+            fromChildAction: { childAction in .search(childAction) },
+            child: { SearchReducer() }
+        )
+        Reduce { state, action in
+            handle(action, state: &state)
+        }
+    }
+}
+
+/// `SearchScreen` again, with the `NestedReducer` generated by `@ComposableStateMachine`.
+@StateMachine
+@ComposableStateMachine
+struct ComposedSearchScreen: StateMachine {
+    struct State: Equatable {
+        @NestedState var search = SearchReducer.State()
+        var foundCount: Int?
+    }
+
+    @CasePathable
+    enum Input: Sendable, Equatable {
+        @Forward(SearchReducer.Action.self)
+        case search(SearchReducer.Action)
+    }
+
+    typealias CancelID = Never
+    typealias IOEffect = Never
+
+    enum IOResult: Sendable, Equatable {
+        @Forward(SearchReducer.Action.self)
+        case search(SearchReducer.Action)
+    }
+
+    static func reduceInput(_ state: State, _ input: Input) -> Transition {
+        .identity
+    }
+
+    static func reduceIOResult(_ state: State, _ ioResult: IOResult) -> Transition {
+        switch ioResult {
+        case .search(.delegate(.found(let count))):
+            .state(State(search: state.search, foundCount: count))
+        case .search:
+            .identity
+        }
+    }
+}

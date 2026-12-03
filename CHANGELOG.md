@@ -4,7 +4,7 @@ All notable changes to this package. Versions before 0.2.0 were tagged upstream.
 
 ## [0.2.0] - Unreleased
 
-A redesign of transitions, cancellation and effect composition, built to match Kakao T's environment. It breaks the API: see [Migration](#migration-from-011).
+A redesign of transitions, cancellation and effect composition. It breaks the API: see [Migration](#migration-from-011).
 
 ### Added
 
@@ -18,15 +18,14 @@ A redesign of transitions, cancellation and effect composition, built to match K
   - an `.undefined` transition (applied like `.identity`)
   - a duplicate effect in one `.effect(…)` (it still runs once). The transition also records it in `Changes.duplicateEffects`, which is part of its equality, so reducer tests catch it.
 - `StateMachineError`: the kind of mistake and the case names of the feature, state, event and effect. It is a `CustomNSError`, so reporters that take an `NSError`, such as Crashlytics, group it by kind.
-- `StateMachineErrorReporter` (`func report(_:) async`), with `.runtimeWarning` (the default, through `reportIssue`) and `.combined(…)`. `Runtimes.make(initialState:errorReporter:stateMachine:withDependencies:)` takes one, and every state machine in the runtime, nested children included, reports to it.
-- `handle(_:state:)`: reduces an action and applies the transition. The default `body` calls it. The transition builders and `reduce(_:_:)` report nothing, so they can be called as pure queries.
-- `reduceNested(into:action:)`: a `StateMachine` requirement that runs the nested children, with a default that runs none. The default `body` runs it first, then the state machine's own transition on the state the children changed. `@ComposableStateMachine` generates it.
+- `StateMachineErrorReporter` (`func report(_:) async`), with `.runtimeWarning` (the default, through `reportIssue`) and `.combined(…)`. `Runtimes.make(_:initialState:errorReporter:decorations:withDependencies:)` takes one, and every state machine in the runtime, nested children included, reports to it.
+- `handle(_:state:)`: reduces an action and applies the transition. The default `body` and the `@ComposableStateMachine` `body` call it. The transition builders and `reduce(_:_:)` report nothing, so they can be called as pure queries.
 - Decorations: effects such as analytics or a trace, added to a state machine's transitions without the state machine knowing.
-  - `StateMachineDecoration`: a static, pure `effects(for:)` that decides from a `TransitionContext` (the old state, the event, the changes, and the computed `newState`), and a `@MainActor` `run(_:)` that sends nothing back.
-  - `Decorated`: a state machine with a decoration. It has the base's `State`, `Input` and `IOResult`, so `Runtime<Decorated<D>>` is `Runtime<Base>` and views don't change. An `.undefined` transition stays `.undefined`, with no decoration effects. Base effects keep their cancel IDs; decoration effects have none, so the base's cancels don't stop them. Reports name the base and its effects.
-  - Decoration effects run on the main actor, in event order, so a trace's lines come out in order.
-  - A decorated composed state machine runs its children first. A child is decorated by providing it with `@NestedStateMachine`.
-  - `CombinedDecoration`, made with `combined(with:)`: two decorations of the same state machine.
+  - `StateMachineDecoration`: a static, pure `effects(for:)` that decides from a `TransitionContext` (the old state, the event, the changes, and the computed `newState`), and an `async` `run(_:)` that sends nothing back.
+  - A runtime's decorations, passed to `Runtimes.make(…, decorations:)`, apply to every state machine of their `Base` type in it, nested children included. `apply` adds their effects to each defined transition; an `.undefined` one gets none.
+  - Decoration effects are ordinary effects with no cancel ID: they run off the main actor and may do I/O. Like any effects of different events, those of events that come together (two sends in one main-actor turn, results arriving at once) may start in either order.
+- `IOEffectJob`, what `runIOEffect` returns: a description of the work, which the runtime starts later, in the effect's own task and after the transition's cancels. Nothing runs while a transition is applied. `.value { … }` returns one result, `.stream { send in … }` sends any number, and `.run { … }` sends none.
+- `StateMachineError.make(kind:feature:state:event:)`, for example to test a reporter.
 - Case names for logs and traces, never values: `stateName(_:)`, `eventName(_:)`, `effectName(_:)` and `cancelIDName(_:)` on `StateMachine`, and `StateMachineNames.caseName(of:)` for any value. Reports use the same names.
 - `@ForwardValue`: forwards a parent case's single value as a child's whole `Input` or `IOResult`, for a child whose `Input` or `IOResult` is a value type rather than an enum.
 - A `@Forward` on an `IOResult` case can target a child's `Input`: the parent's own effect result goes into the child as an Input. That is how a parent commands a nested state machine.
@@ -35,6 +34,7 @@ A redesign of transitions, cancellation and effect composition, built to match K
 - `@NestedStateMachine`: marks the parent property that provides a nested child, paired with the `@NestedState` of the same name, so the child can take the parent's services through its initializer. A child without one is still created with `Child()`. The property's type is the child's type, so it can wrap the feature.
 - `StateMachineTests`: runtime tests with `TestStore`, plus `Transition` value, composition, decoration and case-name tests.
 - `README.ko.md`: Korean version of the guide.
+- A Requirements section in the README: the Swift version, platforms and dependency versions.
 
 ### Changed
 
@@ -42,19 +42,22 @@ A redesign of transitions, cancellation and effect composition, built to match K
 - **Breaking:** `IOEffect` must be `Sendable & Hashable & CancelableByID`. A feature without cancellation declares `typealias CancelID = Never`.
 - **Breaking:** a parent built with `@ComposableStateMachine` must forward every child `IOResult` case (case by case or as a whole enum), or it fails to compile (`switch must be exhaustive`). Forwarding child inputs stays optional.
 - **Breaking:** `apply(_:to:)` is `apply(_:for:to:)`. It takes the action, so it can report mistakes.
-- `@ComposableStateMachine` generates `reduceNested(into:action:)`, which runs the children from a private `_nestedReducers`, instead of `body`. The default `body` runs the children, then the parent's own transition, as before. A hand-written composition can still list its children in `body`, but has to implement `reduceNested` instead to be decorated.
+- `@ComposableStateMachine` generates only `body`, using the library's `reduce` and `apply`.
 - `@StateMachine` and `@ComposableStateMachine` accept only a struct. They used to accept an actor, which cannot conform to TCA's `Reducer`.
+- **Breaking:** `@ComposableStateMachine` also rejects a `@Forward` on a case declaration with several cases (`case a, b`), which forwarded all of them, and two IOResult cases that forward the same child result, of which only the first ever received it. `@NestedState` on anything but a property is an error instead of being ignored.
 - **Breaking:** `@ComposableStateMachine` reports a child it cannot compose instead of leaving it out of `body`: a `@Forward` whose target has no `@NestedState` of that type (such as a typealias, or `State` declared in an extension), a `@NestedState` with no forward, the same child type nested twice, and two `@Forward`s on one case.
 - **Breaking:** a `@Forward` on an `Input` case must target the child's `Input` (or a plain reducer's whole `Action`), and one on an `IOResult` case the child's `IOResult` or `Input`. A mismatched target used to compile and deliver the wrong kind of event.
 - **Breaking:** `@NestedState` on a property whose type is not `FeatureName.State`, such as `CounterFeature.State?` or `[CounterFeature.State]`, or whose initializer does not name the type, is a compile error on the property. It used to be skipped silently, which left the child out of `body`.
 - **Breaking:** a state machine's `Action` must be `StateMachineEvent<Input, IOResult>`, which `@StateMachine` declares. Custom actions are gone (see Removed).
 - **Breaking:** `NestedStateMachine` is `NestedStateMachine<Parent, Child>`, over the parent and child state machines, instead of `NestedStateMachine<ParentState, ParentAction, Child>`. It maps results with `fromChildIOResult: (Child.IOResult) -> Parent.IOResult` instead of `fromChildAction: (Child.Action) -> Parent.Action?`. Every child result has a parent result by type, so hand-written composition cannot drop one either.
 - `NestedStateMachine` runs the child through `_reduce(into:action:)`, as TCA's `Scope` does, so the child's whole `body` runs, without the deprecated `reduce(into:action:)`.
-- `Runtimes.make` accepts any reducer that wraps the state machine, such as `Feature()._printChanges()`.
+- **Breaking:** `runIOEffect` returns `IOEffectJob<IOResult>` instead of `AsyncStream<IOResult>`; `IOResultStream` and `AsyncStream.single` are gone. A stream started its work as soon as it was built, while the transition was applied and before its cancels ran, and a hand-built one kept running after its effect was cancelled.
+- **Breaking:** `applyIOEffect(_:)` and `cancellableIOEffect(_:)` are internal. A hand-written `body` that called them started effects without their reports and decorations; it calls `handle(_:state:)` or `apply(_:for:to:)` instead.
+- **Breaking:** `Runtimes.make` takes the state machine itself as its first argument, an `@autoclosure` still built inside the prepared dependencies, instead of a closure: `Runtimes.make(Feature(), initialState: Feature.State())`. `SM` is inferred. A reducer wrapping the state machine, such as `Feature()._printChanges()`, can't be passed any more; to trace transitions, use a decoration.
 - `Runtime` scopes with the case key path `\.input`.
-- **Breaking:** the minimums match Kakao T: iOS 17 (was iOS 16), TCA 1.26.1 or later (was exactly 1.25.5), and swift-syntax 601.0.1..<605.0.0 (was 509.0.0..<605.0.0).
-- Builds in Kakao T's environment: `swift-tools-version: 5.9` (Swift 5 language mode; was 6.1) with complete strict concurrency checking. `Package.resolved` pins Kakao T's versions, except xctest-dynamic-overlay, because 1.5.2 crashes `TestStore` on Xcode 27.
+- **Breaking:** the minimums are TCA 1.26.1 or later (was exactly 1.25.5) and swift-syntax 600.0.0..<605.0.0 (was 509.0.0..<605.0.0). 600.0.0 is the first swift-syntax that tells a macro the declaration's enclosing context, which the access fix below needs.
 - `StateMachineEvent`'s case key paths `\.input` and `\.ioResult` come from `@CasePathable` instead of hand-written code.
+- Sources and tests are organized by what they serve: `Core` (a standalone state machine), `Composition` (nested children and their macros), `Runtime` (`Runtimes.make`, reports and decorations) and `Names`. The macro module splits the same way, and `@ComposableStateMachine`'s implementation is split into analysis and generation.
 - `TCA-SM.instructions.md` is now `README.md`.
 
 ### Removed
@@ -64,12 +67,15 @@ A redesign of transitions, cancellation and effect composition, built to match K
 - **Breaking:** `DebuggableStateMachine`. Use `CancelID` instead.
 - **Breaking:** custom actions: `StateMachineEventConvertible`. Nothing used them, and their extra cases could not be used with `Scope`.
 - **Breaking:** `@NestedFeature`. Nothing read it: `@ComposableStateMachine` nests only `@NestedState` properties.
-- **Breaking:** `Store.make`. Use `Runtimes.make`, which also takes a wrapping reducer and an error reporter. A state machine is driven by a runtime, not a store.
+- **Breaking:** `Store.make`. Use `Runtimes.make`, which also takes an error reporter and decorations. A state machine is driven by a runtime, not a store.
 - **Breaking:** `StandardRuntime` and `StandardRuntimes`. With custom actions gone, they were `Runtime` and `Runtimes` under other names. Use `Runtime` and `Runtimes`.
-- `@available(iOS 16, *)` annotations, now that the minimum is iOS 17.
+- `@available(iOS 16, *)` annotations, which repeated the iOS 16 minimum.
 
 ### Fixed
 
+- `@StateMachine` and `@ComposableStateMachine` give the members they generate the access of the extension a struct is declared in, when the struct has no access modifier of its own. A state machine in a `public extension` failed to compile, with an internal `Action` and `body`.
+- `@ComposableStateMachine` reads module-qualified markers, such as `@StateMachine.Forward(…)`. It used to ignore them.
+- A state machine without effects (`IOEffect == Never`) gets `runIOEffect` for free, even when it has results, such as a composed parent that only forwards its children's results. The default required `IOResult == Never`.
 - `@ComposableStateMachine` maps each single-case `IOResult` forward back to its own parent case, ahead of a whole-enum forward. 0.1.1 mapped every child `IOResult` to the first forwarded case.
 - Generated code no longer warns `will never be executed` or `default will never be executed`: `toChildAction` uses `if case` checks instead of a `switch` with a `default`, and a child with no forwarded results (`IOResult == Never`) gets an empty `fromChildIOResult` instead of an empty `switch`.
 - Generated code keeps the label of a forwarded parent case, such as `case child(result: Child.IOResult)` or `case search(action: SearchReducer.Action)`. It used to fail to compile with `missing argument label`.
@@ -87,25 +93,21 @@ Reducers:
 | `identity` / `undefined` | `.identity` / `.undefined` |
 | `run(.merge(a, b))` | `.effect(a, b)` |
 
+IO:
+
+| 0.1.1 | 0.2.0 |
+|-------|-------|
+| `func runIOEffect(_:) -> IOResultStream` | `func runIOEffect(_:) -> IOEffectJob<IOResult>` |
+| `.single { result }` | `.value { result }` |
+| `AsyncStream { c in Task { … c.yield(r) … c.finish() } }` | `.stream { send in … await send(r) … }` |
+| a stream that yields nothing | `.run { … }` |
+
 Runtimes:
 
 | 0.1.1 | 0.2.0 |
 |-------|-------|
 | `StandardRuntime<F>` | `Runtime<F>` |
-| `StandardRuntimes<F>.make(…)` | `Runtimes<F>.make(…)` |
-
-Code that used a fork with `cancelID:` arguments (such as Kakao T's Logistics) also maps as follows:
-
-| Fork | 0.2.0 |
-|------|-------|
-| `nextState(s, cancelID: id)` | `.cancel(id).state(s)` |
-| `run(e, cancelID: id)` | `.cancel(id).effect(e)` |
-| `transition(s, e, cancelID: id)` | `.cancel(id).state(s).effect(e)` |
-| `cancel(id)` | `.cancel(id)` |
-| `nextState(s, cancelID: c ? .x : nil)` | `.cancel(c ? .x : nil).state(s)` |
-| `== .state(s, nil)` | `== .state(s)` |
-| `== .transition(s, e, nil)` | `== .state(s).effect(e)` |
-| `== .transition(s, e, .x)` | `== .cancel(.x).state(s).effect(e)` |
+| `StandardRuntimes<F>.make(initialState: s) { F() }` | `Runtimes.make(F(), initialState: s)` |
 
 Other changes:
 
