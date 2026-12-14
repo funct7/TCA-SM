@@ -1,4 +1,4 @@
-// swift-tools-version: 6.1
+// swift-tools-version: 6.4
 import PackageDescription
 import CompilerPluginSupport
 
@@ -19,10 +19,11 @@ let package = Package(
         // StateMachine calls `reportIssue`, which is `@_transparent`: its body is inlined, so StateMachine links
         // IssueReporting symbols directly and must declare it. Xcode builds StateMachine as its own framework when
         // several app targets link it, and links only what is declared here.
-        // This package works with both TCA manifests: with tools 6.4 its IssueReporting product forwards to
-        // swift-issue-reporting (what TCA's Package.swift uses); with older tools it is IssueReporting itself
-        // (what TCA's Package@swift-6.1.swift uses). Either way there is one IssueReporting module.
-        .package(url: "https://github.com/pointfreeco/xctest-dynamic-overlay", from: "1.13.0"),
+        // Take IssueReporting from the same package as TCA and the other Point-Free packages, or Xcode makes two
+        // frameworks named IssueReporting and the build fails. With tools 6.4 (Xcode 27) that is
+        // swift-issue-reporting; Package@swift-6.1.swift uses xctest-dynamic-overlay for older tools (Xcode 26).
+        // Keep the two manifests the same in everything else.
+        .package(url: "https://github.com/pointfreeco/swift-issue-reporting", from: "2.1.0"),
         // 600.0.0 is the first release with `MacroExpansionContext.lexicalContext`, which the macros use.
         .package(url: "https://github.com/swiftlang/swift-syntax", "600.0.0"..<"605.0.0"),
     ],
@@ -42,7 +43,7 @@ let package = Package(
                 "StateMachineMacros",
                 .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
                 .product(name: "CasePaths", package: "swift-case-paths"),
-                .product(name: "IssueReporting", package: "xctest-dynamic-overlay"),
+                .product(name: "IssueReporting", package: "swift-issue-reporting"),
             ]
         ),
         .testTarget(
